@@ -48,13 +48,19 @@ export function resolveEffectiveEvent(
   rawEvent: MemoryEvent,
   verifySignature?: SignatureVerifier
 ): { event: MemoryEvent; degraded: boolean } {
+  if (rawEvent.signature_degraded) {
+    return {
+      event: { ...rawEvent, authority: Math.min(rawEvent.authority, 40) },
+      degraded: true,
+    };
+  }
   if (!verifySignature || rawEvent.authority <= 40) {
     return { event: rawEvent, degraded: false };
   }
   if (verifySignature(rawEvent)) {
     return { event: rawEvent, degraded: false };
   }
-  return { event: { ...rawEvent, authority: 40 }, degraded: true };
+  return { event: { ...rawEvent, authority: 40, signature_degraded: true }, degraded: true };
 }
 
 export function fold(
@@ -256,7 +262,39 @@ function setSingleFact(projection: Projection, event: AssertEvent): void {
   projection.conflicts.delete(event.entity_key);
 }
 
+function getHighestKeyAuthority(projection: Projection, entityKey: string): number {
+  const existing = (projection.active_facts.get(entityKey) ?? [])[0];
+  let maxAuth = existing ? existing.authority : 0;
+  const conflict = projection.conflicts.get(entityKey);
+  if (!conflict) return maxAuth;
+  for (const evt of conflict.conflicting_events) {
+    if (evt.authority > maxAuth) maxAuth = evt.authority;
+  }
+  return maxAuth;
+}
+
+function isStaleSupersede(existing: ActiveFact | undefined, event: SupersedeEvent): boolean {
+  if (!existing) return false;
+  if (event.supersedes_event_id === existing.source_event_id) return false;
+  return event.authority <= existing.authority;
+}
+
+function isSupersedeAuthorized(
+  projection: Projection,
+  existing: ActiveFact | undefined,
+  event: SupersedeEvent
+): boolean {
+  if (event.signature_degraded) return false;
+  const requiredAuth = getHighestKeyAuthority(projection, event.entity_key);
+  if (event.authority < requiredAuth) return false;
+  return !isStaleSupersede(existing, event);
+}
+
 function applySupersede(projection: Projection, event: SupersedeEvent): void {
+  const existing = (projection.active_facts.get(event.entity_key) ?? [])[0];
+  if (!isSupersedeAuthorized(projection, existing, event)) {
+    return;
+  }
   projection.superseded_event_ids.add(event.supersedes_event_id);
   const newFact: ActiveFact = {
     id: event.id,
@@ -271,10 +309,19 @@ function applySupersede(projection: Projection, event: SupersedeEvent): void {
   projection.conflicts.delete(event.entity_key);
 }
 
+function isResolutionAuthorized(projection: Projection, event: ResolveConflictEvent): boolean {
+  if (event.signature_degraded) return false;
+  const requiredAuth = getHighestKeyAuthority(projection, event.entity_key);
+  return event.authority >= requiredAuth;
+}
+
 function applyResolveConflict(
   projection: Projection,
   event: ResolveConflictEvent
 ): void {
+  if (!isResolutionAuthorized(projection, event)) {
+    return;
+  }
   for (const conflictId of event.resolves_event_ids) {
     projection.superseded_event_ids.add(conflictId);
   }

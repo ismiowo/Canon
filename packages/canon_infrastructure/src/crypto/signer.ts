@@ -49,23 +49,31 @@ export function extractResolvesIds(event: MemoryEvent): string {
   return '';
 }
 
+export function extractSlotType(event: MemoryEvent): string {
+  return event.type === 'ASSERT' ? event.slot_type : '';
+}
+
+// Canonical JSON array prevents '|' delimiter injection and binds slot_type so an attacker
+// cannot flip SINGLE_VALUED <-> ACCUMULATIVE without invalidating the HMAC.
 export function getEventSignaturePayload(event: MemoryEvent): string {
   const value = extractEventValue(event);
   const supersedesId = extractSupersedesId(event);
   const resolvesIds = extractResolvesIds(event);
+  const slotType = extractSlotType(event);
 
-  return [
+  return JSON.stringify([
     String(event.schema_version ?? 1),
     event.id,
     event.entity_key,
     String(event.logical_ts ?? 0),
     String(event.authority),
     event.type,
+    slotType,
     value,
     supersedesId,
     resolvesIds,
     event.created_at,
-  ].join('|');
+  ]);
 }
 
 export function signEvent(event: MemoryEvent, secretKey?: string): string {

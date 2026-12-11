@@ -4,10 +4,21 @@
 
 import { createInterface } from 'node:readline';
 import { resolve } from 'node:path';
-import type { EventStore, SlotCardinality } from '../../../canon_domain/src/index.ts';
+import type { EventStore, PolicyConfig, SlotCardinality } from '../../../canon_domain/src/index.ts';
 import { Authority } from '../../../canon_domain/src/index.ts';
-import { resolveProjectRoot, AssertFactUseCase, QueryActiveStateUseCase, RepoOracle } from '../../../canon_application/src/index.ts';
-import { HybridEventStore, InMemoryEventStore } from '../../../canon_infrastructure/src/index.ts';
+import {
+  resolveProjectRoot,
+  loadProjectPolicy,
+  AssertFactUseCase,
+  QueryActiveStateUseCase,
+  RepoOracle,
+} from '../../../canon_application/src/index.ts';
+import {
+  HybridEventStore,
+  InMemoryEventStore,
+  CircuitBreaker,
+  signEvent,
+} from '../../../canon_infrastructure/src/index.ts';
 import { BoundedTaskQueue } from '../concurrency/bounded_queue.ts';
 
 const TOOLS = [
@@ -88,6 +99,7 @@ export class MCPServer {
   private maxAssertionsPerWindow: number = 10;
   private rateLimitWindowMs: number = 60_000;
   private taskQueue: BoundedTaskQueue = new BoundedTaskQueue(4, 50);
+  private circuitBreaker: CircuitBreaker = new CircuitBreaker({ failureThreshold: 5, resetTimeoutMs: 10_000 });
 
   constructor(customStoreOrMode?: string | EventStore) {
     if (customStoreOrMode === ':memory:') {
@@ -110,7 +122,8 @@ export class MCPServer {
     let store = this.stores.get(resolved.canonDir);
     if (!store) {
       this.evictOldestStoreIfFull();
-      store = new HybridEventStore(resolved.canonDir);
+      const policy = loadProjectPolicy(resolved.rootDir);
+      store = new HybridEventStore(resolved.canonDir, policy);
       this.stores.set(resolved.canonDir, store);
     }
     this.touchStoreLru(resolved.canonDir);
@@ -131,6 +144,14 @@ export class MCPServer {
         this.stores.delete(oldest);
       }
     }
+  }
+
+  close(): void {
+    for (const store of this.stores.values()) {
+      store.close();
+    }
+    this.stores.clear();
+    this.storeAccessOrder = [];
   }
 
   startStdio(): void {
@@ -201,7 +222,9 @@ export class MCPServer {
     const args = params?.arguments ?? {};
 
     try {
-      const resultText = await this.taskQueue.enqueue(() => this.dispatchTool(toolName, args));
+      const resultText = await this.taskQueue.enqueue(() =>
+        this.circuitBreaker.execute(() => this.dispatchTool(toolName, args))
+      );
       return {
         jsonrpc: '2.0',
         id,
@@ -232,29 +255,36 @@ export class MCPServer {
   }
 
   private async dispatchTool(name: string, args: any): Promise<string> {
-    const { store, rootDir } = this.getStore(args.context_path);
+    const targetPath = args.context_path ?? args.project_root;
+    const { store, rootDir } = this.getStore(targetPath);
+    const policy = loadProjectPolicy(rootDir);
 
     if (name === 'canon_assert_fact') {
-      return await this.handleAssertTool(args, store, rootDir);
+      return await this.handleAssertTool(args, store, rootDir, policy);
     }
     if (name === 'canon_query_active') {
-      return await this.handleQueryTool(args, store, rootDir);
+      return await this.handleQueryTool(args, store, rootDir, policy);
     }
     if (name === 'canon_resolve_conflict') {
       return `❌ No autorizado: Los agentes no tienen permiso para resolver conflictos. La resolución de conflictos es una decisión humana que debe ejecutarse vía CLI: 'npm run canon resolve ${args.entity_key} <winning_value> <event_ids...>'.`;
     }
     if (name === 'canon_audit_repo') {
-      return await this.handleAuditTool(store, rootDir);
+      return await this.handleAuditTool(store, rootDir, policy);
     }
     return `Herramienta desconocida: ${name}`;
   }
 
-  private async handleAssertTool(args: any, store: EventStore, rootDir: string): Promise<string> {
+  private async handleAssertTool(
+    args: any,
+    store: EventStore,
+    rootDir: string,
+    policy: PolicyConfig
+  ): Promise<string> {
     if (!this.checkRateLimit(rootDir)) {
       return `❌ Rate limit temporal alcanzado (${this.maxAssertionsPerWindow} aserciones por minuto para este proyecto). Esperá unos segundos antes de reintentar.`;
     }
 
-    const assertCase = new AssertFactUseCase(store);
+    const assertCase = new AssertFactUseCase(store, policy);
     const allowNewLeaf = Boolean(args.allow_new_leaf ?? args.new_leaf);
 
     const res = await assertCase.execute({
@@ -272,14 +302,19 @@ export class MCPServer {
     return `✅ Asercion registrada con id ${res.event_id} en ${rootDir}. Proyeccion actualizada.`;
   }
 
-  private async handleQueryTool(args: any, store: EventStore, rootDir: string): Promise<string> {
-    const queryCase = new QueryActiveStateUseCase(store);
+  private async handleQueryTool(
+    args: any,
+    store: EventStore,
+    rootDir: string,
+    policy: PolicyConfig
+  ): Promise<string> {
+    const queryCase = new QueryActiveStateUseCase(store, policy);
     const res = await queryCase.execute({ anchor: args.anchor });
     return `[Proyecto: ${rootDir}]\n` + res.formattedContext;
   }
 
-  private async handleAuditTool(store: EventStore, rootDir: string): Promise<string> {
-    const oracle = new RepoOracle(store, rootDir);
+  private async handleAuditTool(store: EventStore, rootDir: string, policy: PolicyConfig): Promise<string> {
+    const oracle = new RepoOracle(store, rootDir, (e) => signEvent(e), policy);
     const audit = await oracle.auditPackageJson();
     return `🔍 Auditoria completada en ${rootDir}.\n- Claves inspeccionadas: ${audit.checked_keys}\n- Desactualizaciones corregidas: ${audit.mismatches_found}\n- Eventos de supersesion emitidos: ${audit.superseded_events.length}`;
   }

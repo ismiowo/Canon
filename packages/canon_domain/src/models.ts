@@ -20,6 +20,7 @@ export interface BaseEvent {
   logical_ts: number; // Reloj logico para orden total causal (inmune a merges desordenados de Git)
   authority: AuthorityLevel;
   signature?: string; // HMAC-SHA256 para eventos con authority > 40 emitidos por canales confiables
+  signature_degraded?: boolean; // Marcado cuando la firma HMAC falto o fallo y la autoridad bajo a 40
   source_session_id?: string;
   created_at: string;
 }

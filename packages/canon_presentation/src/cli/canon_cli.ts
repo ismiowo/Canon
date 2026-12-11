@@ -6,9 +6,15 @@
 import { randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, writeFileSync } from 'node:fs';
 import { resolve, join } from 'node:path';
-import type { AssertEvent, SlotCardinality } from '../../../canon_domain/src/index.ts';
+import type { AssertEvent, PolicyConfig, SlotCardinality } from '../../../canon_domain/src/index.ts';
 import { Authority } from '../../../canon_domain/src/index.ts';
-import { resolveProjectRoot, QueryActiveStateUseCase } from '../../../canon_application/src/index.ts';
+import {
+  resolveProjectRoot,
+  loadProjectPolicy,
+  QueryActiveStateUseCase,
+  validateFactSecurity,
+  validateNamespaceRegistration,
+} from '../../../canon_application/src/index.ts';
 import { HybridEventStore, signEvent } from '../../../canon_infrastructure/src/index.ts';
 
 export function printHelp(): void {
@@ -96,7 +102,44 @@ export function extractLearnArgs(args: string[]): { key: string; val: string } |
   return { key, val };
 }
 
-export async function handleLearnCommand(args: string[], rootDir: string, store: HybridEventStore): Promise<void> {
+const FLAGS_WITH_VALUE = new Set(['--dir', '--slot', '--policy']);
+
+// Strips flag tokens AND their values (e.g. `--dir /tmp/repo`) so paths never leak into event ID lists.
+export function extractPositionalArgs(args: string[], startIndex: number): string[] {
+  const result: string[] = [];
+  for (let i = startIndex; i < args.length; i++) {
+    const token = args[i];
+    if (FLAGS_WITH_VALUE.has(token)) {
+      i++;
+      continue;
+    }
+    if (token.startsWith('--')) continue;
+    result.push(token);
+  }
+  return result;
+}
+
+export function assertCliSecurityAndNamespace(
+  key: string,
+  val: string,
+  policy: PolicyConfig
+): void {
+  const nsErr = validateNamespaceRegistration(key, policy);
+  if (nsErr) {
+    throw new Error(nsErr);
+  }
+  const secErr = validateFactSecurity(val);
+  if (secErr) {
+    throw new Error(secErr);
+  }
+}
+
+export async function handleLearnCommand(
+  args: string[],
+  rootDir: string,
+  store: HybridEventStore,
+  policy: PolicyConfig
+): Promise<void> {
   if (!isChannelAuthorized(args)) {
     console.error('❌ Error de seguridad: canon learn requiere un canal interactivo (TTY) para certificar USER_EXPLICIT.');
     process.exit(1);
@@ -108,6 +151,8 @@ export async function handleLearnCommand(args: string[], rootDir: string, store:
     printHelp();
     process.exit(1);
   }
+
+  assertCliSecurityAndNamespace(parsed.key, parsed.val, policy);
 
   const slotIndex = args.indexOf('--slot');
   const slotType: SlotCardinality = slotIndex !== -1 && args[slotIndex + 1] === 'ACCUMULATIVE' ? 'ACCUMULATIVE' : 'SINGLE_VALUED';
@@ -139,7 +184,12 @@ export async function handleLearnCommand(args: string[], rootDir: string, store:
   console.log(`   Firma HMAC: ${rawEvent.signature?.slice(0, 16)}...`);
 }
 
-export async function handleResolveCommand(args: string[], rootDir: string, store: HybridEventStore): Promise<void> {
+export async function handleResolveCommand(
+  args: string[],
+  rootDir: string,
+  store: HybridEventStore,
+  policy: PolicyConfig
+): Promise<void> {
   if (!isChannelAuthorized(args)) {
     console.error('❌ Error de seguridad: canon resolve requiere confirmación humana interactiva (TTY).');
     process.exit(1);
@@ -147,11 +197,13 @@ export async function handleResolveCommand(args: string[], rootDir: string, stor
 
   const key = args[3];
   const winningVal = args[4];
-  const resolveIds = args.slice(5).filter((a) => !a.startsWith('--'));
+  const resolveIds = extractPositionalArgs(args, 5);
   if (!key || !winningVal || resolveIds.length === 0) {
     console.error('❌ Error: Se requiere <entity_key> <winning_value> <resolves_event_id1> [id2...]');
     process.exit(1);
   }
+
+  assertCliSecurityAndNamespace(key, winningVal, policy);
 
   const eventId = `res_${randomUUID()}`;
   const resolveEvent = {
@@ -178,9 +230,14 @@ export async function handleResolveCommand(args: string[], rootDir: string, stor
   console.log(`✅ [CANON RESOLVE] Conflicto resuelto para '${key}'. Hecho ganador: '${winningVal}' (id: ${eventId})`);
 }
 
-export async function handleQueryCommand(args: string[], rootDir: string, store: HybridEventStore): Promise<void> {
+export async function handleQueryCommand(
+  args: string[],
+  rootDir: string,
+  store: HybridEventStore,
+  policy: PolicyConfig
+): Promise<void> {
   const anchor = args[3] && !args[3].startsWith('--') ? args[3] : undefined;
-  const queryCase = new QueryActiveStateUseCase(store);
+  const queryCase = new QueryActiveStateUseCase(store, policy);
   const res = await queryCase.execute({ anchor });
   console.log(`[Proyecto: ${rootDir}]`);
   console.log(res.formattedContext);
@@ -190,18 +247,19 @@ async function dispatchStoreCommand(
   command: string,
   args: string[],
   rootDir: string,
-  store: HybridEventStore
+  store: HybridEventStore,
+  policy: PolicyConfig
 ): Promise<void> {
   if (command === 'learn') {
-    await handleLearnCommand(args, rootDir, store);
+    await handleLearnCommand(args, rootDir, store, policy);
     return;
   }
   if (command === 'resolve') {
-    await handleResolveCommand(args, rootDir, store);
+    await handleResolveCommand(args, rootDir, store, policy);
     return;
   }
   if (command === 'query') {
-    await handleQueryCommand(args, rootDir, store);
+    await handleQueryCommand(args, rootDir, store, policy);
     return;
   }
   console.error(`Comando desconocido: ${command}`);
@@ -222,9 +280,10 @@ export async function runCli(args: string[]): Promise<void> {
     return;
   }
 
-  const store = new HybridEventStore(canonDir);
+  const policy = loadProjectPolicy(rootDir);
+  const store = new HybridEventStore(canonDir, policy);
   try {
-    await dispatchStoreCommand(command, args, rootDir, store);
+    await dispatchStoreCommand(command, args, rootDir, store, policy);
   } finally {
     store.close();
   }

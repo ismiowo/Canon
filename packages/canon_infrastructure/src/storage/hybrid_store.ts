@@ -17,8 +17,8 @@ import {
 import { resolve, basename, dirname, relative, normalize } from 'node:path';
 import { createHash } from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
-import type { MemoryEvent, ConflictState, EventStore } from '../../../canon_domain/src/index.ts';
-import { fold, DEFAULT_POLICY_CONFIG } from '../../../canon_domain/src/index.ts';
+import type { MemoryEvent, ConflictState, EventStore, PolicyConfig } from '../../../canon_domain/src/index.ts';
+import { fold, deduplicateEvents, sortEvents, DEFAULT_POLICY_CONFIG } from '../../../canon_domain/src/index.ts';
 import { verifyEventSignature } from '../crypto/signer.ts';
 
 export function isInvalidChildName(name: string): boolean {
@@ -129,18 +129,29 @@ export function extractCacheRowParams(evt: MemoryEvent): {
   supersedesId: string | null;
   resolvesIds: string | null;
   effectiveAuthority: number;
+  signatureDegraded: boolean;
 } {
   const slotType = evt.type === 'ASSERT' ? evt.slot_type : null;
   const value = evt.type === 'SUPERSEDE' ? evt.new_value : evt.type === 'RESOLVE_CONFLICT' ? evt.winning_value : evt.value;
   const supersedesId = (evt.type === 'SUPERSEDE' || evt.type === 'ASSERT') ? evt.supersedes_event_id ?? null : null;
   const resolvesIds = evt.type === 'RESOLVE_CONFLICT' ? JSON.stringify(evt.resolves_event_ids) : null;
 
-  let effectiveAuthority = evt.authority;
-  if (effectiveAuthority > 40 && !verifyEventSignature(evt)) {
-    effectiveAuthority = 40;
-  }
+  const signatureDegraded = evt.authority > 40 && !verifyEventSignature(evt);
+  const effectiveAuthority = signatureDegraded ? 40 : evt.authority;
 
-  return { slotType, value, supersedesId, resolvesIds, effectiveAuthority };
+  return { slotType, value, supersedesId, resolvesIds, effectiveAuthority, signatureDegraded };
+}
+
+export function tryParseEventLine(line: string): MemoryEvent | null {
+  try {
+    const parsed = JSON.parse(line);
+    if (!parsed || typeof parsed.id !== 'string' || typeof parsed.entity_key !== 'string') {
+      return null;
+    }
+    return parsed as MemoryEvent;
+  } catch {
+    return null;
+  }
 }
 
 export class HybridEventStore implements EventStore {
@@ -148,10 +159,13 @@ export class HybridEventStore implements EventStore {
   private readonly jsonlPath: string;
   private readonly lockPath: string;
   private readonly db: DatabaseSync;
+  private readonly policy: PolicyConfig;
+  private corruptLinesCount: number = 0;
 
-  constructor(canonDir: string) {
+  constructor(canonDir: string, policy: PolicyConfig = DEFAULT_POLICY_CONFIG) {
     const safeCanonDir = validateCanonDirPath(canonDir);
     this.canonDir = safeCanonDir;
+    this.policy = policy;
     this.jsonlPath = assertSafeChildPath(safeCanonDir, 'events.jsonl');
     this.lockPath = assertSafeChildPath(safeCanonDir, 'events.jsonl.lock');
     const dbPath = validateDatabasePath(assertSafeChildPath(safeCanonDir, 'cache.db'));
@@ -166,6 +180,10 @@ export class HybridEventStore implements EventStore {
     } catch {}
     this.initCacheSchema();
     this.syncCache();
+  }
+
+  getCorruptLinesCount(): number {
+    return this.corruptLinesCount;
   }
 
   private tryInitSchemaStep(): boolean {
@@ -187,6 +205,7 @@ export class HybridEventStore implements EventStore {
           value TEXT NOT NULL,
           authority INTEGER NOT NULL,
           signature TEXT,
+          signature_degraded INTEGER NOT NULL DEFAULT 0,
           supersedes_event_id TEXT,
           resolves_event_ids TEXT,
           source_session_id TEXT,
@@ -205,19 +224,26 @@ export class HybridEventStore implements EventStore {
     }
   }
 
+  private applyCacheMigrations(): void {
+    const migrations = [
+      `ALTER TABLE memory_events ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1;`,
+      `ALTER TABLE memory_events ADD COLUMN signature TEXT;`,
+      `ALTER TABLE memory_events ADD COLUMN signature_degraded INTEGER NOT NULL DEFAULT 0;`,
+    ];
+    for (const sql of migrations) {
+      try {
+        this.db.exec(sql);
+      } catch {}
+    }
+  }
+
   private initCacheSchema(): void {
     let retries = 5;
     while (retries > 0) {
       if (this.tryInitSchemaStep()) break;
       retries--;
     }
-
-    try {
-      this.db.exec(`ALTER TABLE memory_events ADD COLUMN schema_version INTEGER NOT NULL DEFAULT 1;`);
-    } catch {}
-    try {
-      this.db.exec(`ALTER TABLE memory_events ADD COLUMN signature TEXT;`);
-    } catch {}
+    this.applyCacheMigrations();
   }
 
   syncCache(): { reloaded: boolean; conflicts: ConflictState[] } {
@@ -235,23 +261,23 @@ export class HybridEventStore implements EventStore {
       return { reloaded: false, conflicts: [] };
     }
 
-    const events = this.readEventsFromDisk();
-    events.sort((a, b) => (a.logical_ts ?? 0) - (b.logical_ts ?? 0) || a.id.localeCompare(b.id));
+    // Deduplicate in disk append order BEFORE sorting so a forged duplicate ID appended later
+    // with a lower logical_ts can never displace the original signed event.
+    const uniqueEvents = deduplicateEvents(this.readEventsFromDisk());
+    const events = sortEvents(uniqueEvents);
 
     this.rebuildCacheDb(events, currentHash);
 
-    const projection = fold(events, DEFAULT_POLICY_CONFIG, (e) => verifyEventSignature(e));
+    const projection = fold(events, this.policy, (e) => verifyEventSignature(e));
     return { reloaded: true, conflicts: Array.from(projection.conflicts.values()) };
   }
 
-  private rebuildCacheDb(events: MemoryEvent[], currentHash: string): void {
-    this.db.exec(`DELETE FROM memory_events;`);
-
+  private insertCacheRows(events: MemoryEvent[]): void {
     const insertStmt = this.db.prepare(`
-      INSERT OR REPLACE INTO memory_events (
+      INSERT OR IGNORE INTO memory_events (
         id, schema_version, entity_key, logical_ts, event_type, slot_type, value, authority,
-        signature, supersedes_event_id, resolves_event_ids, source_session_id, created_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        signature, signature_degraded, supersedes_event_id, resolves_event_ids, source_session_id, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
 
     for (const evt of events) {
@@ -266,18 +292,32 @@ export class HybridEventStore implements EventStore {
         p.value,
         p.effectiveAuthority,
         evt.signature ?? null,
+        p.signatureDegraded ? 1 : 0,
         p.supersedesId,
         p.resolvesIds,
         evt.source_session_id ?? null,
         evt.created_at
       );
     }
+  }
 
-    const updateMetaStmt = this.db.prepare(`
-      INSERT INTO cache_meta (key, value) VALUES ('source_sha256', ?)
-      ON CONFLICT(key) DO UPDATE SET value = excluded.value
-    `);
-    updateMetaStmt.run(currentHash);
+  private rebuildCacheDb(events: MemoryEvent[], currentHash: string): void {
+    this.db.exec('BEGIN IMMEDIATE;');
+    try {
+      this.db.exec(`DELETE FROM memory_events;`);
+      this.insertCacheRows(events);
+      const updateMetaStmt = this.db.prepare(`
+        INSERT INTO cache_meta (key, value) VALUES ('source_sha256', ?)
+        ON CONFLICT(key) DO UPDATE SET value = excluded.value
+      `);
+      updateMetaStmt.run(currentHash);
+      this.db.exec('COMMIT;');
+    } catch (err) {
+      try {
+        this.db.exec('ROLLBACK;');
+      } catch {}
+      throw err;
+    }
   }
 
   async withLock<T>(action: () => Promise<T>, signal?: AbortSignal): Promise<T> {
@@ -336,10 +376,24 @@ export class HybridEventStore implements EventStore {
   }
 
   private readEventsFromDisk(): MemoryEvent[] {
-    if (!existsSync(this.jsonlPath)) return [];
+    if (!existsSync(this.jsonlPath)) {
+      this.corruptLinesCount = 0;
+      return [];
+    }
     const content = readFileSync(this.jsonlPath, 'utf8');
     const lines = content.split('\n').filter((l) => l.trim().length > 0);
-    return lines.map((l) => JSON.parse(l));
+    const parsed: MemoryEvent[] = [];
+    let corrupt = 0;
+    for (const line of lines) {
+      const evt = tryParseEventLine(line);
+      if (evt) {
+        parsed.push(evt);
+      } else {
+        corrupt++;
+      }
+    }
+    this.corruptLinesCount = corrupt;
+    return parsed;
   }
 
   private async acquireLock(
@@ -365,6 +419,7 @@ export class HybridEventStore implements EventStore {
       logical_ts: row.logical_ts,
       authority: row.authority,
       signature: row.signature ?? undefined,
+      signature_degraded: row.signature_degraded === 1 ? true : undefined,
       source_session_id: row.source_session_id ?? undefined,
       created_at: row.created_at,
     };

@@ -5,7 +5,7 @@
 
 import { randomUUID } from 'node:crypto';
 import type { EventStore, ResolveConflictEvent, Projection, PolicyConfig } from '../../../canon_domain/src/index.ts';
-import { fold, DEFAULT_POLICY_CONFIG } from '../../../canon_domain/src/index.ts';
+import { fold, DEFAULT_POLICY_CONFIG, validateAssertionSecurity } from '../../../canon_domain/src/index.ts';
 
 export interface ResolveConflictRequest {
   entity_key: string;
@@ -18,8 +18,9 @@ export interface ResolveConflictRequest {
 
 export interface ResolveConflictResult {
   ok: boolean;
-  event_id: string;
-  projection: Projection;
+  event_id?: string;
+  projection?: Projection;
+  error?: string;
 }
 
 export class ResolveConflictUseCase {
@@ -36,9 +37,15 @@ export class ResolveConflictUseCase {
       throw new Error('Operación cancelada por AbortSignal');
     }
 
+    const sec = validateAssertionSecurity(request.winning_value);
+    if (!sec.allowed) {
+      return { ok: false, error: sec.reason ?? 'Rechazado por politica de seguridad' };
+    }
+
     const eventId = `res_${randomUUID()}`;
     const event: ResolveConflictEvent = {
       id: eventId,
+      schema_version: 1,
       entity_key: request.entity_key,
       logical_ts: 0,
       resolves_event_ids: request.resolves_event_ids,

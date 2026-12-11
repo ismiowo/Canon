@@ -7,8 +7,10 @@
 import { readFileSync, existsSync } from 'node:fs';
 import { join } from 'node:path';
 import { randomUUID } from 'node:crypto';
-import type { EventStore, SupersedeEvent, ActiveFact } from '../../../canon_domain/src/index.ts';
-import { Authority, fold } from '../../../canon_domain/src/index.ts';
+import type { EventStore, SupersedeEvent, ActiveFact, MemoryEvent, PolicyConfig } from '../../../canon_domain/src/index.ts';
+import { Authority, DEFAULT_POLICY_CONFIG, fold } from '../../../canon_domain/src/index.ts';
+
+export type EventSigner = (event: MemoryEvent) => string;
 
 export interface AuditResult {
   checked_keys: number;
@@ -34,12 +36,14 @@ export function loadPackageDependencies(projectRoot: string): Record<string, str
 export function createOracleSupersedeEvent(
   entityKey: string,
   fact: ActiveFact,
-  realVersion: string
+  realVersion: string,
+  logicalTs: number = 0
 ): SupersedeEvent {
   return {
     id: `oracle_${randomUUID()}`,
+    schema_version: 1,
     entity_key: entityKey,
-    logical_ts: 0,
+    logical_ts: logicalTs,
     supersedes_event_id: fact.source_event_id,
     new_value: realVersion,
     authority: Authority.REPO_ORACLE,
@@ -57,10 +61,19 @@ export function isVersionMismatched(activeFacts: ActiveFact[] | undefined, realV
 export class RepoOracle {
   private store: EventStore;
   private projectRoot: string;
+  private signEventFn?: EventSigner;
+  private policy: PolicyConfig;
 
-  constructor(store: EventStore, projectRoot: string) {
+  constructor(
+    store: EventStore,
+    projectRoot: string,
+    signEventFn?: EventSigner,
+    policy: PolicyConfig = DEFAULT_POLICY_CONFIG
+  ) {
     this.store = store;
     this.projectRoot = projectRoot;
+    this.signEventFn = signEventFn;
+    this.policy = policy;
   }
 
   async auditPackageJson(signal?: AbortSignal): Promise<AuditResult> {
@@ -68,9 +81,20 @@ export class RepoOracle {
     if (!allDeps) {
       return { checked_keys: 0, mismatches_found: 0, superseded_events: [] };
     }
+    const runAudit = () => this.applyAuditUnderLock(allDeps, signal);
+    if (this.store.withLock) {
+      return await this.store.withLock(runAudit, signal);
+    }
+    return await runAudit();
+  }
 
+  private async applyAuditUnderLock(
+    allDeps: Record<string, string>,
+    signal?: AbortSignal
+  ): Promise<AuditResult> {
     const allEvents = await this.store.getAllEvents(signal);
-    const projection = fold(allEvents);
+    const projection = fold(allEvents, this.policy);
+    let nextTs = allEvents.reduce((max, e) => Math.max(max, e.logical_ts ?? 0), 0);
 
     const supersededEvents: string[] = [];
     let checkedKeys = 0;
@@ -80,13 +104,14 @@ export class RepoOracle {
       checkedKeys++;
       const entityKey = `dep:${depName}:version`;
       const activeFacts = projection.active_facts.get(entityKey);
+      if (!isVersionMismatched(activeFacts, realVersion)) continue;
 
-      if (isVersionMismatched(activeFacts, realVersion)) {
-        mismatches++;
-        const evt = createOracleSupersedeEvent(entityKey, activeFacts![0], realVersion);
-        await this.store.append(evt, signal);
-        supersededEvents.push(evt.id);
-      }
+      mismatches++;
+      nextTs++;
+      const evt = createOracleSupersedeEvent(entityKey, activeFacts![0], realVersion, nextTs);
+      if (this.signEventFn) evt.signature = this.signEventFn(evt);
+      await this.persistOracleEvent(evt, signal);
+      supersededEvents.push(evt.id);
     }
 
     return {
@@ -94,5 +119,13 @@ export class RepoOracle {
       mismatches_found: mismatches,
       superseded_events: supersededEvents,
     };
+  }
+
+  private async persistOracleEvent(evt: SupersedeEvent, signal?: AbortSignal): Promise<void> {
+    if (this.store.appendUnlocked) {
+      this.store.appendUnlocked(evt);
+      return;
+    }
+    await this.store.append(evt, signal);
   }
 }
