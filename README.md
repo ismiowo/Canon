@@ -1,126 +1,125 @@
-# Canon: Deterministic Truth-Maintenance Memory for AI Coding Agents
+# Canon
 
-> **Memoria determinística basada en Event Sourcing y mantenimiento de verdad para agentes de código.**
-> Resuelve obsolescencia, envenenamiento y contradicciones sin depender de similitud vectorial o adivinanzas de LLMs.
+> **Event-sourced, Git-mergeable truth-maintenance memory for AI coding agents.**  
+> Deterministic projection `(Event[], Policy) -> ActiveState` with an HMAC authority boundary — zero vector-similarity guesswork.
 
 ---
 
-## Arquitectura Hexagonal y Modularización Física
+## Why Canon Exists
 
-Canon está estructurado en 4 paquetes concéntricos totalmente desacoplados bajo workspaces de npm, cumpliendo estrictamente con la Regla de Dependencia Unidireccional Inversa y límites de complejidad ciclomática ($CC \le 5$ e Índice de Mantenibilidad $MI \ge 75$):
+Naive agent memory (`MEMORY.md` dumps or vector RAG over chat logs) breaks in three predictable ways:
 
+1. **Silent staleness:** an agent remembers `"we use Jest"` three months after you migrated `package.json` to `node:test`.
+2. **Unresolved contradictions:** one session writes `branch_naming = "feature/*"` and another writes `branch_naming = "feat/*"`, leaving future prompts flipping a coin.
+3. **Prompt-injection & file-tampering poisoning:** an untrusted prompt tricks the agent into overwriting a human-confirmed convention or sneaking a synonym key into memory.
+
+### Concrete Example
+
+```text
+1. Human pins an authoritative convention via CLI (authority = 100, HMAC-signed):
+   $ npm run canon learn convention:git:branch_naming "feat/*"
+
+2. Later, an AI agent tries to overwrite it via MCP (authority <= 40) or hand-edits events.jsonl:
+   - Missing or invalid HMAC signature -> automatically downgraded to INFERRED (40).
+   - Cannot override USER_EXPLICIT (100) or CODE_VERIFIED (80).
+   - Attempting to invent a sibling synonym key (e.g. convention:git:branch_format) is blocked.
+
+3. When two equal-authority assertions conflict, Canon opens a bounded dispute instead of
+   silently picking the latest line — and only a human can settle it via `npm run canon resolve`.
 ```
+
+---
+
+## Architecture
+
+Canon is structured as a 4-package npm workspace with strict inward dependencies (`domain` has zero external dependencies and zero I/O):
+
+```text
 canon/
-├── .github/
-│   └── workflows/
-│       └── ci.yml                          # CI Pipeline: Lint de Complejidad, Métricas Martin, SQALE y SonarCloud
-│
 ├── packages/
-│   ├── canon_domain/                       # Capa 1: Dominio Puro (0 dependencias externas, 0 I/O)
+│   ├── canon_domain/                 # Pure core (0 external deps, 0 I/O)
 │   │   └── src/
-│   │       ├── models.ts                   # Eventos inmutables, active facts y estados de conflicto
-│   │       ├── policy.ts                   # Reglas de amortiguación por namespace y extracción de subsistemas
-│   │       ├── fold.ts                     # Reductor puro determinista: (Event[], Policy) -> Projection
-│   │       ├── security.ts                 # Sanitizador defensivo contra fuga de secretos y credenciales
+│   │       ├── models.ts             # Immutable events, active facts, conflict states
+│   │       ├── policy.ts             # Namespace damping rules & subsystem extraction
+│   │       ├── fold.ts               # Pure deterministic reducer: (Event[], Policy) -> Projection
+│   │       ├── security.ts           # Secret/credential redaction & input sanitizer
 │   │       └── ports/
-│   │           └── event_store.ts          # Contrato desacoplado EventStore (withLock, appendUnlocked)
+│   │           └── event_store.ts    # Storage port contract (withLock, appendUnlocked)
 │   │
-│   ├── canon_application/                  # Capa 2: Casos de Uso y Oráculo Mecánico
+│   ├── canon_application/            # Use cases & mechanical repo oracle
 │   │   └── src/
 │   │       ├── use_cases/
-│   │       │   ├── assert_fact.ts          # Aserción con validación fail-closed y cuotas
-│   │       │   ├── query_active_state.ts   # Consulta y formateo de contexto para prompts de LLM
-│   │       │   └── resolve_conflict.ts     # Arbitraje y resolución explícita de disputas
+│   │       │   ├── assert_fact.ts          # Fail-closed validation & dispute quotas
+│   │       │   ├── query_active_state.ts   # Active state query & LLM prompt formatter
+│   │       │   └── resolve_conflict.ts     # Explicit human conflict arbitration
 │   │       ├── oracle/
-│   │       │   └── repo_oracle.ts          # Oráculo mecánico contra package.json
+│   │       │   └── repo_oracle.ts          # Verifies facts against package.json
 │   │       └── resolver/
-│   │           └── path_resolver.ts        # Aislamiento monorepo con boundary techo en .git
+│   │           └── path_resolver.ts        # Monorepo isolation bounded at .git root
 │   │
-│   ├── canon_infrastructure/               # Capa 3: Adaptadores de Salida (Persistencia y Criptografía)
+│   ├── canon_infrastructure/         # Storage, HMAC signing & resilience adapters
 │   │   └── src/
 │   │       ├── storage/
-│   │       │   ├── in_memory.ts            # Fake en memoria para tests instantáneos
-│   │       │   ├── sqlite_store.ts         # SQLite nativo (node:sqlite)
-│   │       │   └── hybrid_store.ts         # events.jsonl + cache SQLite + mutex FS + validación de path
+│   │       │   ├── in_memory.ts            # In-memory fake for fast contract/unit tests
+│   │       │   ├── sqlite_store.ts         # Native SQLite adapter (node:sqlite)
+│   │       │   └── hybrid_store.ts         # Append-only events.jsonl + SQLite cache + FS mutex
 │   │       ├── crypto/
-│   │       │   └── signer.ts               # HMAC-SHA256 con cobertura campo por campo (USER_EXPLICIT)
+│   │       │   └── signer.ts               # Field-by-field HMAC-SHA256 signing (USER_EXPLICIT)
 │   │       └── resilience/
-│   │           └── circuit_breaker.ts      # Circuit Breaker failover con estados Closed/Open/HalfOpen
+│   │           └── circuit_breaker.ts      # Closed / Open / HalfOpen storage failover
 │   │
-│   └── canon_presentation/                 # Capa 4: Adaptadores de Entrada (Driving)
+│   └── canon_presentation/           # Driving adapters (CLI + MCP)
 │       └── src/
 │           ├── cli/
-│           │   └── canon_cli.ts            # Canal confiable humano (learn, resolve, register)
+│           │   └── canon_cli.ts            # Trusted human CLI (learn, resolve, register)
 │           ├── concurrency/
-│           │   └── bounded_queue.ts        # Cola con contrapresión (backpressure saturación 429)
+│           │   └── bounded_queue.ts        # Backpressure queue (cap: 50 tasks, 4 workers -> 429)
 │           └── mcp/
-│               └── server.ts               # Servidor MCP stdio nativo JSON-RPC 2.0
+│               └── server.ts               # Native stdio JSON-RPC 2.0 MCP server
 │
-├── scripts/                                # Auditores Deterministas de Arquitectura y Calidad
-│   ├── check_complexity.ts                 # Validador de Complejidad Ciclomática (CC <= 5) y MI (>= 75)
-│   ├── audit_metrics.ts                    # Auditor de Acoplamiento y Distancia (Robert C. Martin D < 0.70)
-│   └── sqale_audit.ts                      # Modelo financiero de deuda técnica SQALE + Capers Jones F(MI)
-│
-└── tests/                                  # Suite de Pruebas Automatizadas (34 tests)
-    ├── benchmark/
-    │   └── test_staleness_ci.test.ts       # Benchmarks de supersesión, amortiguación y jerarquía
-    ├── helpers/
-    │   └── concurrency_worker.ts           # Workers auxiliares para concurrencia multi-proceso
-    └── unit/
-        ├── test_sqlite_and_security.test.ts
-        ├── test_use_cases.test.ts
-        ├── test_repo_oracle.test.ts
-        ├── test_mcp_server.test.ts
-        ├── test_hmac_authority_degradation.test.ts
-        ├── test_hybrid_and_resolver.test.ts
-        └── test_resilience_and_backpressure.test.ts
+├── scripts/                          # Complexity, coupling & audit scripts
+└── tests/                            # Automated unit, concurrency & staleness benchmark suite (34 tests)
 ```
 
 ---
 
-## Modelo de Amenazas y Límites de Seguridad
+## Threat Model & Security Boundaries
 
-### Lo que Canon SÍ Protege (Garantías Fuertes)
+### What Canon Enforces
 
-1. **Invariante Fuerte de Autoridad:**
-   - **Ninguna secuencia de llamadas MCP (`assert`, `supersede`, `resolve`) puede cambiar el valor activo de un hecho con autoridad mayor a 40 (`USER_EXPLICIT` = 100 o `CODE_VERIFIED` = 80).**
-   - El endpoint `canon_resolve_conflict` **no está expuesto en MCP**. La resolución de disputas es estrictamente humana y requiere el CLI (`canon resolve`).
-2. **Defensa Criptográfica contra Inyección de Prompts y Manipulación de Archivos:**
-   - Si un agente alucinado o un prompt inyectado escribe manualmente una línea con `"authority": 100` en `events.jsonl`, el motor detecta la falta de firma HMAC válida y **degrada el evento inmediatamente a 40 (`INFERRED`)**.
-   - **Cobertura exhaustiva de la firma HMAC:** La firma cubre campo por campo: `schema_version`, `id`, `entity_key`, `logical_ts`, `authority`, `type`, `value`, `supersedes_event_id`, `resolves_event_ids`, y `created_at`.
-   - **Anti-Resurrección de Hechos:** Si se intenta mover un evento firmado antiguo al final del log alterando su `logical_ts`, la firma se invalida, el evento se degrada a 40 y el hecho supersedido no resucita.
-   - **Deduplicación Estricta por ID:** Copiar una línea firmada N veces en `events.jsonl` es deduplicado por ID antes del fold y en SQLite, impidiendo ataques de replay en slots `ACCUMULATIVE`.
-3. **Defensa contra Path Traversal y Connection String Injection:**
-   - Verificación estricta de rutas con `path.relative`, control de bytes nulos (`\0`), limitación a extensiones esperadas (`.lock`, `.jsonl`, `.db`) y rechazo de URIs SQLite no deseadas (`file:...?mode=...`).
-4. **Prevención de Bifurcación Léxica:**
-   - Si ya existen hojas en un subsistema (ej: `branch_naming` en `convention:git`), un agente (autoridad <= 40) **no puede inventar una hoja sinónima** (ej: `branch_format`). Para crear nuevas hojas bajo un subsistema existente, se requiere el canal humano (`npm run canon learn`).
-5. **Acotamiento de Disputas (Anti-Spam):**
-   - Máximo **1 disputa por clave** y un tope de **5 disputas abiertas en simultáneo**, evitando que un agente degrade el contexto llenando el prompt de alertas ⚠️.
+1. **Authority invariant:** No sequence of MCP calls (`assert`, `supersede`) can overwrite a fact with authority `> 40` (`USER_EXPLICIT = 100` or `CODE_VERIFIED = 80`). `resolve_conflict` is intentionally **not exposed over MCP** — only the human CLI can settle disputes.
+2. **Cryptographic integrity against prompt injection & raw file edits:**
+   - Manually appending `"authority": 100` to `events.jsonl` without a valid HMAC signature is automatically downgraded to `40 (INFERRED)` during fold.
+   - Signatures cover every security-relevant field: `schema_version`, `id`, `entity_key`, `logical_ts`, `authority`, `type`, `value`, `supersedes_event_id`, `resolves_event_ids`, and `created_at`.
+   - **Replay & resurrection defense:** duplicate event IDs are deduplicated before fold and in SQLite; moving an old signed line to the end of the log cannot resurrect a superseded fact.
+3. **Path traversal & SQLite URI defense:** strict `path.relative` validation, null-byte (`\0`) rejection, extension allowlist (`.lock`, `.jsonl`, `.db`), and rejection of `file:...?mode=...` connection strings.
+4. **Lexical bifurcation guard:** once a subsystem has registered leaf keys (e.g. `convention:git:branch_naming`), agents (`authority <= 40`) cannot invent synonym keys under the same subsystem.
+5. **Dispute spam caps:** max **1 open dispute per key** and **5 concurrent open disputes** total.
 
-### Lo que Canon NO Protege (Frontera del Entorno de Ejecución)
+### What Canon Does NOT Protect Against (Explicit Trust Boundary)
 
 > [!WARNING]
-> **Frontera de Confianza:** Canon protege contra **errores del LLM, alucinaciones, inyecciones de prompt y ediciones no autorizadas de archivos o MCP**, **NO** contra un agente que cuente con permisos de ejecución en tu terminal y acceso irrestricto a tu directorio de usuario (`~`).
-> 
-> - La clave secreta vive en `~/.canon/secret.key`. Un agente con herramienta de ejecución en terminal y auto-aprobación del usuario puede hacer `cat ~/.canon/secret.key` o correr comandos de Node.
-> - La verificación `isTTY` es una salvaguarda de UX contra scripts desatendidos, pero las terminales integradas en IDEs modernos (PTY) pueden simular un TTY interactivo.
-> - La seguridad absoluta contra procesos del mismo usuario a nivel de SO requiere aislamiento en contenedores o sandboxing del agente fuera del host.
+> Canon protects against **LLM mistakes, hallucinations, prompt injections, and unauthorized MCP/file edits** — **not** against an agent running with unrestricted shell execution in your own OS user account.
+>
+> - The signing key lives at `~/.canon/secret.key`. Any agent granted auto-approved terminal execution can read `~/.canon/secret.key` or invoke Node directly.
+> - `isTTY` checks guard against unattended scripts, but IDE pseudo-terminals (PTYs) can emulate an interactive TTY.
+> - OS-level isolation against a malicious local process requires running the agent inside a container or sandbox.
 
 ---
 
-## Concurrencia, Resiliencia y Backpressure
+## Concurrency & Resilience
 
-1. **Locks Inter-Proceso Reales:** Probado con múltiples subprocesos de Node (`child_process.fork`) compitiendo simultáneamente contra `events.jsonl` bajo mutex atómico (`mkdirSync`).
-2. **Recuperación Automática de Stale Locks:** Si el IDE o el proceso MCP muere inesperadamente dejando `events.jsonl.lock` en disco, los procesos posteriores detectan si el lock tiene más de 5 segundos de antigüedad, lo rompen automáticamente y continúan sin requerir intervención manual.
-3. **Circuit Breaker:** Protege adaptadores I/O ante fallos en cascada. Tras 3 fallos consecutivos abre el circuito conmutando al almacén alternativo de fallback de manera determinista.
-4. **Bounded Task Queue:** Cola de ejecución concurrente con límite duro de saturación (Tope: 50 tareas, Concurrencia: 4 workers). Dispara rechazo inmediato de saturación (código 429) evitando acumulación descontrolada de memoria.
-5. **Cancelación Reactiva:** Soporte cooperativo de `AbortSignal` propagado a través de casos de uso y adaptadores para interrumpir operaciones en vuelo.
+- **Cross-process file locking:** tested with concurrent `child_process.fork` workers racing on `events.jsonl` using atomic `mkdirSync` mutexes.
+- **Stale lock recovery:** locks older than 5 seconds (e.g. after an IDE/MCP crash) are automatically reclaimed without manual cleanup.
+- **Circuit breaker failover:** opens after 3 consecutive storage I/O failures and falls back deterministically.
+- **Bounded task queue:** caps in-flight MCP work at 50 queued tasks / 4 concurrent workers, returning immediate 429 backpressure instead of unbounded memory growth.
+- **Cooperative cancellation:** propagates `AbortSignal` through use cases and adapters.
 
 ---
 
-## Configuración en Antigravity IDE (MCP)
+## MCP Setup (Antigravity / Compatible Clients)
 
-Para conectar Canon a Antigravity mediante MCP, agregá la siguiente entrada en tu archivo `mcp_config.json`:
+Add Canon to your `mcp_config.json` (pairs cleanly with [usury](https://github.com/ismiowo/usury) for closed-loop debt verification):
 
 ```json
 {
@@ -135,39 +134,48 @@ Para conectar Canon a Antigravity mediante MCP, agregá la siguiente entrada en 
   }
 }
 ```
-> Reemplazá `<path-to-canon>` con la ruta absoluta donde clonaste el repositorio (por ejemplo, `C:\\Users\\<your-user>\\...` en Windows o `/home/<your-user>/...` en Linux/macOS).
+
+Replace `<path-to-canon>` with your local clone path (e.g. `C:\Users\<user>\Repos\Canon` on Windows or `/home/<user>/Canon` on Linux/macOS).
 
 ---
 
-## Comandos del CLI Humano
+## Human CLI Usage
 
 ```bash
-# Registrar un hecho con máxima autoridad (USER_EXPLICIT = 100) firmado
+# Record a signed high-authority fact (USER_EXPLICIT = 100)
 npm run canon learn convention:git:branch_naming "feat/*"
 
-# Resolver una disputa pendiente eligiendo el valor ganador
+# Resolve an open dispute by selecting the winning value and disputed event IDs
 npm run canon resolve convention:git:branch_naming "feat/*" evt_123 evt_456
 
-# Registrar un nuevo namespace en canon_policy.yaml
+# Register a new namespace policy in canon_policy.yaml
 npm run canon register "infra:*" --policy interrupt
 ```
 
 ---
 
-## Ejecutar Tests, Cobertura y Auditorías Arquitectónicas
+## Testing & Verification Scripts
+
+Requires Node.js with `--experimental-strip-types` and `node:sqlite`.
 
 ```bash
-# 1. Ejecutar toda la suite de pruebas (34 tests unitarios y benchmarks)
+# Run unit tests, cross-process lock tests, and staleness benchmarks (34 tests)
 npm test
 
-# 2. Generar reporte de cobertura LCOV para SonarCloud
+# Generate LCOV coverage report
 npm run test:coverage
 
-# 3. Auditoría integral de calidad, arquitectura y complejidad
+# Run all local static architecture & complexity checks
 npm run audit
 ```
 
-### Scripts de Auditoría Determinista:
-- **`npm run lint:complexity`**: Verifica que ninguna función exceda Complejidad Ciclomática $CC \le 5$ y que el Índice de Mantenibilidad sea $MI \ge 75$.
-- **`npm run audit:metrics`**: Calcula métricas estructurales de Robert C. Martin ($C_a, C_e, I, A, D$) asegurando que la distancia a la secuencia principal cumpla $D < 0.70$.
-- **`npm run audit:sqale`**: Ejecuta el modelo financiero de deuda técnica SQALE y fricción operativa de Capers Jones ($TDR < 5.0\%$, Deuda Técnica = $0).
+Individual check scripts included in `package.json`:
+- `npm run lint:complexity` — enforces function cyclomatic complexity (`CC <= 5`) and maintainability thresholds (`MI >= 75`) across `packages/`.
+- `npm run audit:metrics` — checks package-level coupling & distance from main sequence (`D < 0.70`).
+- `npm run audit:sqale` — runs the repository's internal SQALE/complexity script (`scripts/sqale_audit.ts`).
+
+---
+
+## License
+
+MIT
